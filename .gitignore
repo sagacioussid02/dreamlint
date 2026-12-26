@@ -5,3 +5,7 @@ dist/
 build/
 *.egg-info/
 dreamlint-proposal.md
+jetbrains/**/build/
+jetbrains/**/.gradle/
+jetbrains/**/.intellijPlatform/
+jetbrains/**/.kotlin/

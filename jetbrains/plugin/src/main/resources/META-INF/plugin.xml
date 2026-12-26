@@ -1,0 +1,40 @@
+<idea-plugin>
+    <id>dev.dreamlint</id>
+    <name>DreamLint</name>
+    <vendor url="https://github.com/sagacioussid02/dreamlint">sagacioussid02</vendor>
+
+    <!--
+      Freemium paid plugin on JetBrains Marketplace. optional="true": the IDE
+      loads the plugin without a license; Pro checks ask for one (Pro.kt).
+      The product code is a placeholder until JetBrains approves the paid
+      plugin; release-date and release-version must be updated for each
+      paid release (see JetBrains "Add required parameters").
+    -->
+    <product-descriptor code="PDREAMLINT" release-date="20261226" release-version="10" optional="true"/>
+
+    <description><![CDATA[
+<p>Lint your AI agent's memory folder (Claude Code memory, daily notes, Obsidian-style vaults) right in the IDE.
+DreamLint finds notes that are duplicated, contradicted by newer ones, superseded or stale, and highlights the exact
+lines. It is read-only and deterministic: no model calls, no network.</p>
+<p><b>Free:</b> exact duplicate paragraphs, stale notes and historical markers.</p>
+<p><b>Pro:</b> near-duplicate paragraphs, contradicting facts with the newest value marked, and superseded notes.</p>
+<p>Same checks as the open-source <a href="https://github.com/sagacioussid02/dreamlint">DreamLint CLI</a>.</p>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>org.intellij.plugins.markdown</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <externalAnnotator language="Markdown" implementationClass="dev.dreamlint.idea.DreamLintAnnotator"/>
+        <toolWindow id="DreamLint" anchor="bottom" factoryClass="dev.dreamlint.idea.DreamLintToolWindowFactory"/>
+        <projectConfigurable parentId="tools" instance="dev.dreamlint.idea.DreamLintConfigurable"
+                             id="dev.dreamlint.settings" displayName="DreamLint"/>
+    </extensions>
+
+    <actions>
+        <action id="dev.dreamlint.Rescan" class="dev.dreamlint.idea.RescanAction"
+                text="DreamLint: Scan Memory Folder" description="Find duplicated, contradicted, superseded and stale memory notes">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

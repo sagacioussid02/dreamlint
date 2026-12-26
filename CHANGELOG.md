@@ -24,6 +24,10 @@ alphabetical order. Patch releases keep their city.
   default. (#5)
 - `examples/memory` sample folder, CI on Python 3.10 and 3.13, contributing
   guide and bug-report template. (#4)
+- `jetbrains/`: DreamLint as a JetBrains IDE plugin (tool window, inline
+  highlights, settings), with the checks ported to Kotlin and kept in step
+  with `dreamlint.py` by parity tests. Freemium: near-duplicates,
+  contradictions and superseded notes are Pro.
 
 ### Changed
 - Near-duplicate search is indexed instead of comparing every pair:
