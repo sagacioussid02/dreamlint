@@ -7,8 +7,10 @@ smaller, cleaner set. It never modifies the scanned folder: it reports,
 and (with --propose) writes a per-change action list for human approval.
 
     python3 dreamlint.py <folder> [--stale-days 90] [--format text|json] [--propose] [--out DIR]
+                         [--fail-on duplicate,contradiction,superseded,stale|none]
 
-Exit codes: 0 = clean, 1 = findings, 2 = usage/scan error.
+Exit codes: 0 = nothing actionable, 1 = actionable findings (see --fail-on),
+2 = usage/scan error. Informational findings never set exit 1.
 Stdlib only. Deterministic: no LLM calls, no network, runs offline.
 """
 
@@ -32,12 +34,21 @@ MIN_PARAGRAPH_TOKENS = 4
 HISTORICAL_MARKERS = ("superseded", "no longer", "moved to", "replaced by")
 # Files treated as the curated, higher-priority copy when choosing a keeper.
 PRIORITY_FILES = {"memory.md"}
+# Superseded: an older note must share this much body text (token-set
+# Jaccard) with the newer same-titled note, or restate one of its claims
+# with a new value, before it counts as superseded.
+SUPERSEDE_OVERLAP = 0.5
+# A title used by more than this many notes is a template ("Daily log",
+# "Notes"), not a subject, and is skipped by the superseded check.
+TEMPLATE_TITLE_NOTES = 3
+CHECK_KINDS = ("duplicate", "contradiction", "superseded", "stale")
 
 DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 TOKEN_RE = re.compile(r"[a-z0-9']+")
 BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
 BOLD_CLAIM_RE = re.compile(r"^\*\*(.+?)\*\*\s*(?::|—|–|-)?\s*(.+)$")
 KV_CLAIM_RE = re.compile(r"^([^:—–]{2,60}?)\s*(?::|—|–)\s+(.+)$")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 
 
 # ---------------------------------------------------------------- model
@@ -59,6 +70,7 @@ class Claim:
     key_raw: str
     value: str           # normalized value
     value_raw: str
+    subject: str = ""    # normalized subject the claim is about ("" = global)
 
 
 @dataclass
@@ -67,6 +79,7 @@ class Note:
     rel: str             # path relative to scanned root, posix style
     text: str
     note_date: date | None
+    journal: bool = False  # date in the filename (a daily/log note)
     paragraphs: list = field(default_factory=list)
     claims: list = field(default_factory=list)
 
@@ -79,6 +92,17 @@ class Note:
                 return normalize_key(m.group(1))
         return normalize_key(self.path.stem)
 
+    @property
+    def body_tokens(self) -> frozenset:
+        """Tokens of the note's text, without frontmatter and heading lines."""
+        text = self.text
+        if text.startswith("---"):
+            end = text.find("\n---", 3)
+            if end != -1:
+                text = text[end + 4:]
+        lines = [ln for ln in text.splitlines() if not HEADING_RE.match(ln)]
+        return token_set("\n".join(lines))
+
 
 @dataclass
 class Finding:
@@ -86,6 +110,7 @@ class Finding:
     summary: str
     details: list = field(default_factory=list)
     info: bool = False   # informational only (e.g. explicit historical markers)
+    tie: bool = False    # contradiction whose newest values share a date
 
 
 # ---------------------------------------------------------------- helpers
@@ -125,6 +150,15 @@ def frontmatter_date(text: str) -> date | None:
     block = text[3:end] if end != -1 else text[3:2000]
     m = re.search(r"^date:\s*\"?(\d{4}-\d{2}-\d{2})", block, re.M)
     return first_date_in(m.group(1)) if m else None
+
+
+def is_journal(path: Path) -> bool:
+    """A note with a date in its filename (2026-10-01.md): a daily or log
+    entry. Its H1 title ("Daily log", "2026-10-01") names the day, not a
+    subject. A frontmatter date alone doesn't make a journal: topic notes
+    carry one too."""
+    m = DATE_RE.search(path.name)
+    return bool(m and parse_date(*m.groups()))
 
 
 def note_date_for(path: Path, text: str) -> date | None:
@@ -192,9 +226,25 @@ def split_paragraphs(note: Note) -> list:
 
 def extract_claims(note: Note) -> list:
     """Structured claims from bullet lines: `key: value`, `key — value`,
-    and bolded-lead bullets (`**Key:** value`)."""
+    and bolded-lead bullets (`**Key:** value`).
+
+    Each claim is scoped to the subject it is about, so a generic key such
+    as `Status` in two different project notes is not a contradiction:
+    - a topic note's claims are about its title (`# Project Alpha`);
+    - in a journal note or a curated priority file (`MEMORY.md`) the H1
+      names the file, not a subject, so claims under it are global and
+      claims under a `##` (or deeper) heading are about that heading.
+    So `## Alpha` in MEMORY.md and a note titled `# Alpha` share a subject."""
     claims = []
+    sectioned = note.journal or note.path.name.lower() in PRIORITY_FILES
+    base = "" if sectioned else note.title
+    subject = base
     for i, line in enumerate(note.text.splitlines(), start=1):
+        h = HEADING_RE.match(line)
+        if h:
+            if sectioned:
+                subject = base if len(h.group(1)) == 1 else normalize_key(h.group(2))
+            continue
         m = BULLET_RE.match(line)
         if not m:
             continue
@@ -213,7 +263,8 @@ def extract_claims(note: Note) -> list:
         key = normalize_key(key_raw)
         if len(key) < 2 or not value_raw:
             continue
-        claims.append(Claim(note, i, key, key_raw, normalize_value(value_raw), value_raw))
+        claims.append(Claim(note, i, key, key_raw, normalize_value(value_raw), value_raw,
+                            subject))
     return claims
 
 
@@ -227,7 +278,8 @@ def load_notes(root: Path) -> list:
         except OSError:
             continue
         note = Note(path=path, rel=path.relative_to(root).as_posix(),
-                    text=text, note_date=note_date_for(path, text))
+                    text=text, note_date=note_date_for(path, text),
+                    journal=is_journal(path))
         note.paragraphs = split_paragraphs(note)
         note.claims = extract_claims(note)
         notes.append(note)
@@ -318,12 +370,12 @@ def check_contradictions(notes: list) -> tuple:
     category field, not a single fact — it is counted as ignored, openly."""
     findings = []
     ignored = 0
-    by_key: dict[str, list] = {}
+    by_key: dict[tuple, list] = {}
     for n in notes:
         for c in n.claims:
             if is_fact_claim(c):
-                by_key.setdefault(c.key, []).append(c)
-    for key, claims in sorted(by_key.items()):
+                by_key.setdefault((c.subject, c.key), []).append(c)
+    for (subject, key), claims in sorted(by_key.items()):
         values = {c.value for c in claims}
         files = {c.note.rel for c in claims}
         if len(values) > MAX_FACT_VALUES:
@@ -334,21 +386,44 @@ def check_contradictions(notes: list) -> tuple:
         ordered = sorted(claims,
                          key=lambda c: (c.note.note_date or date.min, c.note.rel, c.line))
         winner = ordered[-1]
+        newest_date = winner.note.note_date
+        newest_values = {c.value for c in claims if c.note.note_date == newest_date}
+        tie = newest_date is None or len(newest_values) > 1
         details = []
         for c in ordered:
             d = c.note.note_date.isoformat() if c.note.note_date else "unknown date"
-            mark = " ← wins (newest)" if c is winner else ""
+            if tie:
+                mark = " ← tie, review" if c.note.note_date == newest_date else ""
+            else:
+                mark = " ← wins (newest)" if c is winner else ""
             details.append(f"{c.note.rel}:{c.line} ({d}): {c.value_raw}{mark}")
+        about = f" ({subject})" if subject else ""
         findings.append(Finding(
             "contradiction",
-            f'"{key}" stated with {len(values)} different values',
+            f'"{key}"{about} stated with {len(values)} different values',
             details,
+            tie=tie,
         ))
     return findings, ignored
 
 
-def check_superseded(notes: list) -> list:
+def covers_same_content(old: "Note", new: "Note") -> bool:
+    """True when the newer note restates the older one: enough shared body
+    text, or (outside journals) a shared claim key with a new value."""
+    a, b = old.body_tokens, new.body_tokens
+    if a and b and len(a & b) / len(a | b) >= SUPERSEDE_OVERLAP:
+        return True
+    if old.journal and new.journal:
+        return False
+    new_values = {c.key: c.value for c in new.claims}
+    return any(c.key in new_values and new_values[c.key] != c.value
+               for c in old.claims)
+
+
+def check_superseded(notes: list) -> tuple:
+    """Returns (findings, skipped_template_titles)."""
     findings = []
+    skipped_templates = 0
 
     # Explicit historical markers: informational, never an error.
     for n in notes:
@@ -371,18 +446,22 @@ def check_superseded(notes: list) -> list:
     for title, group in sorted(by_title.items()):
         if len(group) < 2:
             continue
+        if len(group) > TEMPLATE_TITLE_NOTES:
+            skipped_templates += 1
+            continue
         dated = [n for n in group if n.note_date]
         if len(dated) < 2:
             continue
         newest = max(dated, key=lambda n: (n.note_date, n.rel))
         for n in dated:
-            if n is not newest and n.note_date < newest.note_date:
+            if (n is not newest and n.note_date < newest.note_date
+                    and covers_same_content(n, newest)):
                 findings.append(Finding(
                     "superseded",
                     f'"{title}" in {n.rel} ({n.note_date}) is covered again by a newer note',
                     [f"newer: {newest.rel} ({newest.note_date})"],
                 ))
-    return findings
+    return findings, skipped_templates
 
 
 def check_stale(notes: list, stale_days: int, today: date) -> list:
@@ -458,6 +537,10 @@ def build_proposal(notes: list, findings: list, proposed: int) -> str:
             lines.append(f"- MERGE: {f.summary}")
             for d in f.details:
                 lines.append(f"  - {d}")
+        elif f.kind == "contradiction" and f.tie:
+            lines.append(f"- REVIEW (same date, no clear newest): {f.summary}")
+            for d in f.details:
+                lines.append(f"  - {d}")
         elif f.kind == "contradiction":
             lines.append(f"- DROP older claim: {f.summary}")
             for d in f.details:
@@ -475,28 +558,38 @@ def build_proposal(notes: list, findings: list, proposed: int) -> str:
 
 # ---------------------------------------------------------------- report
 
-def run_scan(root: Path, stale_days: int) -> dict:
+def run_scan(root: Path, stale_days: int, fail_on: tuple = CHECK_KINDS) -> dict:
     notes = load_notes(root)
     today = date.today()
     findings = []
     findings += check_duplicates(notes)
     contra, ignored_fields = check_contradictions(notes)
     findings += contra
-    findings += check_superseded(notes)
+    superseded, skipped_templates = check_superseded(notes)
+    findings += superseded
     findings += check_stale(notes, stale_days, today)
     proposed = proposed_note_count(notes, findings)
-    counts = {k: sum(1 for f in findings if f.kind == k)
-              for k in ("duplicate", "contradiction", "superseded", "stale")}
+    # counts are actionable findings only; informational ones are counted apart
+    counts = {k: sum(1 for f in findings if f.kind == k and not f.info)
+              for k in CHECK_KINDS}
+    info = {k: sum(1 for f in findings if f.kind == k and f.info)
+            for k in CHECK_KINDS}
+    blocking = sum(1 for f in findings if not f.info and f.kind in fail_on)
     return {
         "folder": str(root),
         "notes_scanned": len(notes),
         "findings_total": len(findings),
+        "findings_blocking": blocking,
+        "fail_on": list(fail_on),
         "counts": counts,
+        "info_counts": info,
         "proposed_notes": proposed,
         "ignored_log_fields": ignored_fields,
+        "skipped_template_titles": skipped_templates,
         "coverage": COVERAGE_LINE,
         "findings": [
-            {"kind": f.kind, "summary": f.summary, "details": f.details, "info": f.info}
+            {"kind": f.kind, "summary": f.summary, "details": f.details,
+             "info": f.info, "tie": f.tie}
             for f in findings
         ],
         "_notes": notes,
@@ -516,23 +609,50 @@ def render_text(result: dict) -> str:
             f"Ignored {result['ignored_log_fields']} high-cardinality log field(s) "
             "(labels reused with many different values across notes — records, not facts)."
         )
+    if result.get("skipped_template_titles"):
+        out.append(
+            f"Skipped {result['skipped_template_titles']} template title(s) "
+            f"(used by more than {TEMPLATE_TITLE_NOTES} notes, like \"Daily log\") "
+            "in the superseded check."
+        )
     out.append("")
-    for kind in ("duplicate", "contradiction", "superseded", "stale"):
+    headers = {"duplicate": "DUPLICATES", "contradiction": "CONTRADICTIONS",
+               "superseded": "SUPERSEDED", "stale": "STALE"}
+    for kind in CHECK_KINDS:
         items = [f for f in result["_findings"] if f.kind == kind]
         if not items:
             continue
-        out.append(f"{kind.upper()}S ({len(items)})")
+        out.append(f"{headers[kind]} ({len(items)})")
         for f in items:
             out.append(f"  {f.summary}")
             for d in f.details:
                 out.append(f"    {d}")
         out.append("")
+    info = result["info_counts"]
+
+    def part(label: str, kind: str) -> str:
+        extra = f" (+{info[kind]} info)" if info[kind] else ""
+        return f"{label} {counts[kind]}{extra}"
+
     out.append(
         f"Summary: {result['notes_scanned']} notes → proposed {result['proposed_notes']} | "
-        f"duplicates {counts['duplicate']}, contradictions {counts['contradiction']}, "
-        f"superseded {counts['superseded']}, stale {counts['stale']}"
+        + ", ".join([part("duplicates", "duplicate"), part("contradictions", "contradiction"),
+                     part("superseded", "superseded"), part("stale", "stale")])
     )
     return "\n".join(out)
+
+
+def parse_fail_on(value: str) -> tuple:
+    """`--fail-on duplicate,contradiction` → ("duplicate", "contradiction");
+    `none` → () so the exit code is always 0 after a successful scan."""
+    raw = [v.strip().lower() for v in value.split(",") if v.strip()]
+    if raw == ["none"]:
+        return ()
+    bad = [v for v in raw if v not in CHECK_KINDS]
+    if bad or not raw:
+        raise argparse.ArgumentTypeError(
+            f"expected a comma list of {', '.join(CHECK_KINDS)} (or 'none'), got {value!r}")
+    return tuple(raw)
 
 
 # ---------------------------------------------------------------- main
@@ -549,6 +669,11 @@ def main(argv=None) -> int:
                         help="also write dreamlint-proposal.md (never into the scanned folder)")
     parser.add_argument("--out", default=None,
                         help="directory for dreamlint-proposal.md (default: current directory)")
+    parser.add_argument("--fail-on", type=parse_fail_on, default=CHECK_KINDS,
+                        metavar="KINDS",
+                        help="comma list of checks whose findings exit 1: "
+                             "duplicate,contradiction,superseded,stale (default: all), "
+                             "or 'none'. Informational findings never fail.")
     args = parser.parse_args(argv)
 
     root = Path(args.folder)
@@ -556,7 +681,7 @@ def main(argv=None) -> int:
         print(f"error: {args.folder} is not a folder", file=sys.stderr)
         return 2
 
-    result = run_scan(root.resolve(), args.stale_days)
+    result = run_scan(root.resolve(), args.stale_days, args.fail_on)
 
     if args.propose:
         out_dir = Path(args.out).resolve() if args.out else Path.cwd()
@@ -584,7 +709,7 @@ def main(argv=None) -> int:
         if args.propose:
             print(f"Proposal written to {proposal_path} (not applied)")
 
-    return 1 if result["findings_total"] else 0
+    return 1 if result["findings_blocking"] else 0
 
 
 if __name__ == "__main__":
