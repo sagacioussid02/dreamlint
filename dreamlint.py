@@ -8,6 +8,7 @@ and (with --propose) writes a per-change action list for human approval.
 
     python3 dreamlint.py <folder> [--stale-days 90] [--format text|json] [--propose] [--out DIR]
                          [--fail-on duplicate,contradiction,superseded,stale|none]
+                         [--exclude GLOB ...] [--no-default-ignores]
 
 Exit codes: 0 = nothing actionable, 1 = actionable findings (see --fail-on),
 2 = usage/scan error. Informational findings never set exit 1.
@@ -17,7 +18,10 @@ Stdlib only. Deterministic: no LLM calls, no network, runs offline.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import math
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -42,6 +46,11 @@ SUPERSEDE_OVERLAP = 0.5
 # "Notes"), not a subject, and is skipped by the superseded check.
 TEMPLATE_TITLE_NOTES = 3
 CHECK_KINDS = ("duplicate", "contradiction", "superseded", "stale")
+# Folders never scanned unless --no-default-ignores is passed: dependency,
+# build and tool folders, plus any folder whose name starts with a dot.
+DEFAULT_IGNORED_DIRS = {"node_modules", "venv", "dist", "build", "__pycache__",
+                        "site-packages"}
+IGNORE_FILE = ".dreamlintignore"
 
 DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 TOKEN_RE = re.compile(r"[a-z0-9']+")
@@ -268,9 +277,56 @@ def extract_claims(note: Note) -> list:
     return claims
 
 
-def load_notes(root: Path) -> list:
+def read_ignore_file(root: Path) -> list:
+    """Patterns from <root>/.dreamlintignore: one glob per line, # comments."""
+    try:
+        lines = (root / IGNORE_FILE).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+def is_excluded(rel: str, patterns: list) -> bool:
+    """Glob match against the posix path relative to the scanned folder.
+    `archive/**`, `archive/` and `archive` all exclude the archive folder."""
+    for pat in patterns:
+        pat = pat.lstrip("/")
+        bare = pat.rstrip("/")
+        if (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, bare)
+                or fnmatch.fnmatch(rel, bare + "/*")):
+            return True
+    return False
+
+
+def iter_markdown(root: Path, exclude: list, default_ignores: bool = True):
+    """Markdown files under root, sorted, without descending into ignored
+    folders (so a repo's node_modules is never even walked)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        keep = []
+        for d in dirnames:
+            rel = (base / d).relative_to(root).as_posix()
+            if default_ignores and (d.startswith(".") or d in DEFAULT_IGNORED_DIRS):
+                continue
+            if is_excluded(rel, exclude):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for f in filenames:
+            if not f.lower().endswith(".md"):
+                continue
+            path = base / f
+            if is_excluded(path.relative_to(root).as_posix(), exclude):
+                continue
+            found.append(path)
+    return sorted(found)
+
+
+def load_notes(root: Path, exclude: list = (), default_ignores: bool = True) -> list:
     notes = []
-    for path in sorted(root.rglob("*.md")):
+    patterns = list(exclude) + read_ignore_file(root)
+    for path in iter_markdown(root, patterns, default_ignores):
         if not path.is_file():
             continue
         try:
@@ -323,27 +379,55 @@ def check_duplicates(notes: list) -> list:
         ))
 
     # Near duplicates: paragraph token-set Jaccard >= threshold, across notes.
-    seen_pairs = set()
-    pool = [p for p in substantive if id(p) not in in_exact]
-    for i in range(len(pool)):
-        for j in range(i + 1, len(pool)):
-            a, b = pool[i], pool[j]
-            if a.note is b.note or not a.tokens or not b.tokens:
-                continue
-            sim = len(a.tokens & b.tokens) / len(a.tokens | b.tokens)
-            if sim >= NEAR_DUP_THRESHOLD:
-                key = tuple(sorted((id(a), id(b))))
-                if key in seen_pairs:
-                    continue
-                seen_pairs.add(key)
-                keeper = min((a, b), key=keep_rank)
-                findings.append(Finding(
-                    "duplicate",
-                    f"near-duplicate paragraphs ({sim:.0%} similar): "
-                    f"{a.note.rel}:{a.line} ≈ {b.note.rel}:{b.line}",
-                    [f"keep {keeper.note.rel}:{keeper.line}"],
-                ))
+    pool = [p for p in substantive if id(p) not in in_exact and p.tokens]
+    for i, j in near_duplicate_pairs(pool, NEAR_DUP_THRESHOLD):
+        a, b = pool[i], pool[j]
+        if a.note is b.note:
+            continue
+        sim = len(a.tokens & b.tokens) / len(a.tokens | b.tokens)
+        keeper = min((a, b), key=keep_rank)
+        findings.append(Finding(
+            "duplicate",
+            f"near-duplicate paragraphs ({sim:.0%} similar): "
+            f"{a.note.rel}:{a.line} ≈ {b.note.rel}:{b.line}",
+            [f"keep {keeper.note.rel}:{keeper.line}"],
+        ))
     return findings
+
+
+def near_duplicate_pairs(pool: list, threshold: float) -> list:
+    """All index pairs (i < j) whose token sets have Jaccard >= threshold,
+    in the same order as a full pairwise scan, without comparing every pair.
+
+    Prefix filtering (as in PPJoin): order each set's tokens rarest first.
+    Two sets with Jaccard >= t must share a token among the first
+    |A| - ceil(t * |A|) + 1 tokens of A, so only paragraphs that share a
+    prefix token are compared. A size filter drops pairs whose sizes alone
+    rule the threshold out. The result is exact, not an approximation."""
+    freq: dict[str, int] = {}
+    for p in pool:
+        for t in p.tokens:
+            freq[t] = freq.get(t, 0) + 1
+    ordered = [sorted(p.tokens, key=lambda t: (freq[t], t)) for p in pool]
+    index: dict[str, list] = {}
+    for i, toks in enumerate(ordered):
+        prefix = len(toks) - math.ceil(threshold * len(toks)) + 1
+        for t in toks[:prefix]:
+            index.setdefault(t, []).append(i)
+    candidates = set()
+    for ids in index.values():
+        for x in range(len(ids)):
+            for y in range(x + 1, len(ids)):
+                candidates.add((ids[x], ids[y]))
+    pairs = []
+    for i, j in candidates:
+        a, b = pool[i].tokens, pool[j].tokens
+        small, large = sorted((len(a), len(b)))
+        if small < threshold * large:
+            continue
+        if len(a & b) / len(a | b) >= threshold:
+            pairs.append((i, j))
+    return sorted(pairs)
 
 
 MAX_FACT_VALUES = 5        # more distinct values than this = log field, not a fact
@@ -516,6 +600,10 @@ def proposed_note_count(notes: list, findings: list) -> int:
                 dup_norms_kept_elsewhere.add((p.note.rel, p.norm))
     for n in notes:
         paras = substantive[n.rel]
+        # A note that states a fact (claim) of its own is never removable just
+        # because its prose is duplicated: the claim may be the newest value.
+        if n.claims:
+            continue
         if paras and all((n.rel, p.norm) in dup_norms_kept_elsewhere for p in paras):
             removable.add(n.rel)
     return max(0, len(notes) - len(removable))
@@ -558,8 +646,9 @@ def build_proposal(notes: list, findings: list, proposed: int) -> str:
 
 # ---------------------------------------------------------------- report
 
-def run_scan(root: Path, stale_days: int, fail_on: tuple = CHECK_KINDS) -> dict:
-    notes = load_notes(root)
+def run_scan(root: Path, stale_days: int, fail_on: tuple = CHECK_KINDS,
+             exclude: tuple = (), default_ignores: bool = True) -> dict:
+    notes = load_notes(root, exclude, default_ignores)
     today = date.today()
     findings = []
     findings += check_duplicates(notes)
@@ -674,6 +763,12 @@ def main(argv=None) -> int:
                         help="comma list of checks whose findings exit 1: "
                              "duplicate,contradiction,superseded,stale (default: all), "
                              "or 'none'. Informational findings never fail.")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help="skip paths matching GLOB, relative to the folder "
+                             "(repeatable), e.g. --exclude 'archive/**'. "
+                             f"Patterns in <folder>/{IGNORE_FILE} are added too.")
+    parser.add_argument("--no-default-ignores", action="store_true",
+                        help="also scan node_modules, venv, dist, build and dot-folders")
     args = parser.parse_args(argv)
 
     root = Path(args.folder)
@@ -681,7 +776,8 @@ def main(argv=None) -> int:
         print(f"error: {args.folder} is not a folder", file=sys.stderr)
         return 2
 
-    result = run_scan(root.resolve(), args.stale_days, args.fail_on)
+    result = run_scan(root.resolve(), args.stale_days, args.fail_on,
+                      tuple(args.exclude), not args.no_default_ignores)
 
     if args.propose:
         out_dir = Path(args.out).resolve() if args.out else Path.cwd()

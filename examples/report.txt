@@ -1,0 +1,25 @@
+DreamLint — 7 notes scanned, 6 findings
+Coverage: deterministic checks only (duplicates, structured contradictions, superseded, stale). Semantic contradictions are not checked in v1.
+
+DUPLICATES (2)
+  exact duplicate paragraph in 2 places: MEMORY.md:16, 2026-11-03.md:7
+    keep MEMORY.md:16
+    drop copy at 2026-11-03.md:7
+  near-duplicate paragraphs (86% similar): deploy-process-v1.md:6 ≈ deploy-process.md:6
+    keep deploy-process.md:6
+
+CONTRADICTIONS (2)
+  "preferred editor" (preferences) stated with 2 different values
+    MEMORY.md:8 (2026-10-01): vim
+    2026-11-03.md:5 (2026-11-03): neovim ← wins (newest)
+  "status" (project alpha) stated with 2 different values
+    MEMORY.md:13 (2026-10-01): in review
+    project-alpha.md:6 (2026-11-20): shipped ← wins (newest)
+
+SUPERSEDED (2)
+  historical marker 'no longer' at 2026-11-04.md:3 (info)
+    Wrote the deploy notes up properly; the old wiki runbook is no longer used.
+  "deploy process" in deploy-process-v1.md (2026-09-01) is covered again by a newer note
+    newer: deploy-process.md (2026-11-10)
+
+Summary: 7 notes → proposed 6 | duplicates 2, contradictions 2, superseded 1 (+1 info), stale 0
