@@ -160,6 +160,56 @@ class TestContradictions(CorpusTestCase):
         self.assertNotIn("contradiction", kinds(r))
 
 
+class TestContradictionScoping(CorpusTestCase):
+    """Issue #1: claims are compared only within the same subject."""
+
+    def test_generic_keys_in_unrelated_project_notes_not_flagged(self):
+        write(self.root, "alpha.md", "# Project Alpha\n\n- Status: done\n- Owner: Priya\n")
+        write(self.root, "beta.md", "# Project Beta\n\n- Status: blocked\n- Owner: Dev\n")
+        r = scan(self.root)
+        self.assertNotIn("contradiction", kinds(r))
+
+    def test_same_subject_in_two_notes_still_flagged(self):
+        write(self.root, "alpha.md", "# Project Alpha\n\n- Status: done\n")
+        write(self.root, "alpha-update.md", "# Project Alpha\n\n- Status: blocked\n")
+        r = scan(self.root)
+        cons = [f for f in r["findings"] if f["kind"] == "contradiction"]
+        self.assertEqual(len(cons), 1)
+        self.assertIn("project alpha", cons[0]["summary"])
+
+    def test_memory_section_matches_topic_note_title(self):
+        write(self.root, "MEMORY.md",
+              "# Memory\n\n## Alpha\n\n- Status: done\n\n## Beta\n\n- Status: blocked\n")
+        write(self.root, "alpha.md", "# Alpha\n\n- Status: paused\n")
+        r = scan(self.root)
+        cons = [f for f in r["findings"] if f["kind"] == "contradiction"]
+        self.assertEqual(len(cons), 1)
+        self.assertIn("alpha", cons[0]["summary"])
+        joined = " ".join(cons[0]["details"])
+        self.assertIn("paused", joined)
+        self.assertNotIn("blocked", joined)
+
+    def test_journal_sections_scope_claims(self):
+        write(self.root, "2026-10-01.md", "# Daily log\n\n## Alpha\n\n- Status: done\n")
+        write(self.root, "2026-10-02.md", "# Daily log\n\n## Beta\n\n- Status: blocked\n")
+        r = scan(self.root)
+        self.assertNotIn("contradiction", kinds(r))
+
+    def test_same_date_contradiction_is_a_tie(self):
+        write(self.root, "a.md", "# Editor\n\n- Preferred: vim\n")
+        write(self.root, "b.md", "# Editor\n\n- Preferred: emacs\n")
+        r = scan(self.root)  # no dates: both fall back to today's mtime
+        cons = [f for f in r["findings"] if f["kind"] == "contradiction"]
+        self.assertEqual(len(cons), 1)
+        self.assertTrue(cons[0]["tie"])
+        joined = " ".join(cons[0]["details"])
+        self.assertIn("tie, review", joined)
+        self.assertNotIn("wins", joined)
+        proposal = dreamlint.build_proposal(r["_notes"], r["_findings"], r["proposed_notes"])
+        self.assertIn("REVIEW (same date", proposal)
+        self.assertNotIn("DROP older claim", proposal)
+
+
 class TestSuperseded(CorpusTestCase):
     def test_same_title_newer_note_supersedes(self):
         write(self.root, "2026-10-01.md", "# Project status\n\nOld status text here.\n")
@@ -192,6 +242,52 @@ class TestSuperseded(CorpusTestCase):
         r = scan(self.root)
         sup = [f for f in r["findings"] if f["kind"] == "superseded" and not f["info"]]
         self.assertEqual(sup, [])
+
+
+class TestSupersededNeedsSharedContent(CorpusTestCase):
+    """Issue #2: a shared heading alone does not make a note superseded."""
+
+    def test_daily_notes_sharing_a_heading_not_superseded(self):
+        write(self.root, "2026-10-01.md",
+              "# Daily log\n\nWorked on alpha today with lots of detail here.\n")
+        write(self.root, "2026-10-02.md",
+              "# Daily log\n\nWorked on beta today, different stuff entirely here.\n")
+        r = scan(self.root)
+        sup = [f for f in r["findings"] if f["kind"] == "superseded" and not f["info"]]
+        self.assertEqual(sup, [])
+        self.assertEqual(r["proposed_notes"], 2)
+
+    def test_restated_and_changed_process_is_superseded(self):
+        write(self.root, "deploy-2026-09.md",
+              "---\ndate: 2026-09-01\n---\n# Deploy process\n\n"
+              "Run the tests, build the image, push it to the registry, "
+              "then deploy to staging and promote to production by hand.\n")
+        write(self.root, "deploy-2026-11.md",
+              "---\ndate: 2026-11-01\n---\n# Deploy process\n\n"
+              "Run the tests, build the image, push it to the registry, "
+              "then deploy to staging and promote to production automatically.\n")
+        r = scan(self.root)
+        sup = [f for f in r["findings"] if f["kind"] == "superseded" and not f["info"]]
+        self.assertEqual(len(sup), 1)
+        self.assertIn("deploy-2026-09.md", sup[0]["summary"])
+
+    def test_topic_note_with_changed_claim_is_superseded(self):
+        write(self.root, "home-v1.md",
+              "---\ndate: 2026-01-01\n---\n# Home\n\n- City: Denver\n")
+        write(self.root, "home-v2.md",
+              "---\ndate: 2026-06-01\n---\n# Home\n\nWe moved this spring.\n\n- City: Provo\n")
+        r = scan(self.root)
+        sup = [f for f in r["findings"] if f["kind"] == "superseded" and not f["info"]]
+        self.assertEqual(len(sup), 1)
+
+    def test_template_titles_skipped_and_counted(self):
+        for i in range(5):
+            write(self.root, f"2026-10-0{i + 1}.md",
+                  "# Daily log\n\n## Mood\n\nFine today overall, nothing much to add.\n")
+        r = scan(self.root)
+        sup = [f for f in r["findings"] if f["kind"] == "superseded" and not f["info"]]
+        self.assertEqual(sup, [])
+        self.assertEqual(r["skipped_template_titles"], 1)
 
 
 class TestStale(CorpusTestCase):
@@ -262,6 +358,41 @@ class TestCli(unittest.TestCase):
             write(root, "b.md", "# B\n\nThe user prefers tea over coffee in the morning always.\n")
             proc = self.run_cli(str(root))
             self.assertEqual(proc.returncode, 1)
+
+    def test_exit_0_when_only_informational(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "notes"
+            root.mkdir()
+            import datetime
+            today = datetime.date.today().isoformat()
+            write(root, f"{today}.md", "# Home\n\nWe moved to Denver last year and love it here.\n")
+            proc = self.run_cli(str(root))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("superseded 0 (+1 info)", proc.stdout)
+            proc = self.run_cli(str(root), "--format", "json")
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["findings_blocking"], 0)
+            self.assertEqual(data["info_counts"]["superseded"], 1)
+
+    def test_fail_on_limits_which_checks_exit_1(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "notes"
+            root.mkdir()
+            write(root, "a.md", "# A\n\nThe user prefers tea over coffee in the morning always.\n")
+            write(root, "b.md", "# B\n\nThe user prefers tea over coffee in the morning always.\n")
+            self.assertEqual(self.run_cli(str(root), "--fail-on", "contradiction").returncode, 0)
+            self.assertEqual(self.run_cli(str(root), "--fail-on", "duplicate").returncode, 1)
+            self.assertEqual(self.run_cli(str(root), "--fail-on", "none").returncode, 0)
+            self.assertEqual(self.run_cli(str(root), "--fail-on", "typo").returncode, 2)
+
+    def test_section_headers_spelled_correctly(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "notes"
+            root.mkdir()
+            write(root, "a.md", "# A\n\n- Old address: 1 Main St, no longer used.\n")
+            proc = self.run_cli(str(root))
+            self.assertIn("SUPERSEDED (1)", proc.stdout)
+            self.assertNotIn("SUPERSEDEDS", proc.stdout)
 
     def test_exit_2_missing_folder(self):
         proc = self.run_cli("/nonexistent/folder/xyz")
