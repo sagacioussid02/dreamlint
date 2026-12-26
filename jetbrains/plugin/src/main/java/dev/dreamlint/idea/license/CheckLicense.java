@@ -142,7 +142,8 @@ public class CheckLicense {
     if (registerAction != null) {
       // This API is available starting from IDE version 243.*.
       // For older IDE versions, use: registerAction.actionPerformed(AnActionEvent.createFromDataContext("", new Presentation(), asDataContext(productCode, message)))
-      ActionUtil.performAction(registerAction, AnActionEvent.createEvent(asDataContext(productCode, message), new Presentation(), "", ActionUiKind.NONE, null));
+      // ActionUtil.performAction (used in JetBrains' sample) isn't in 2025.1; invokeAction is.
+      ActionUtil.invokeAction(registerAction, asDataContext(productCode, message), ActionPlaces.UNKNOWN, null, null);
     }
   }
 
