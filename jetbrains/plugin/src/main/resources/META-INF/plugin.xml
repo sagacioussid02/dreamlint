@@ -8,7 +8,8 @@
       loads the plugin without a license; Pro checks ask for one (Pro.kt).
       The product code is a placeholder until JetBrains approves the paid
       plugin; release-date and release-version must be updated for each
-      paid release (see JetBrains "Add required parameters").
+      paid release, and release-version must match the start of the plugin
+      version (10 for 1.0.x).
     -->
     <product-descriptor code="PDREAMLINT" release-date="20261226" release-version="10" optional="true"/>
 
