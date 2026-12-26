@@ -24,7 +24,7 @@ jobs:
           python-version: "3.13"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.14.3"
+          gradle-version: "9.9.4"
       - name: Kotlin checks match dreamlint.py (parity tests)
         run: gradle -p jetbrains/core test
       - name: Build the plugin
