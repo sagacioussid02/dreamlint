@@ -335,6 +335,82 @@ class TestCleanCorpus(CorpusTestCase):
         self.assertEqual(r["findings_total"], 0)
 
 
+class TestProposal(CorpusTestCase):
+    def test_note_with_its_own_claim_not_counted_removable(self):
+        write(self.root, "MEMORY.md",
+              "# Memory\n\nThe assistant should always confirm before sending email.\n")
+        write(self.root, "2026-11-03.md",
+              "# Daily log\n\n- Editor: neovim\n\n"
+              "The assistant should always confirm before sending email.\n")
+        r = scan(self.root)
+        self.assertEqual(r["proposed_notes"], 2)
+
+
+class TestExample(unittest.TestCase):
+    def test_example_report_is_current(self):
+        repo = Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "examples/memory", "--stale-days", "3650"],
+            capture_output=True, text=True, cwd=repo)
+        expected = (repo / "examples" / "report.txt").read_text(encoding="utf-8")
+        self.assertEqual(proc.stdout, expected)
+
+
+class TestScanScope(CorpusTestCase):
+    """Issue #5: what gets scanned."""
+
+    def test_node_modules_and_dot_folders_skipped(self):
+        write(self.root, "CLAUDE.md", "# Project\n\nProject memory lives here.\n")
+        write(self.root, "node_modules/pkg/README.md", "# pkg\n\nA dependency readme.\n")
+        write(self.root, ".venv/lib/README.md", "# venv\n\nA virtualenv readme.\n")
+        write(self.root, "build/notes.md", "# build\n\nBuild output.\n")
+        r = scan(self.root)
+        self.assertEqual([n.rel for n in r["_notes"]], ["CLAUDE.md"])
+
+    def test_no_default_ignores_scans_everything(self):
+        write(self.root, "a.md", "# A\n\nTop level note.\n")
+        write(self.root, "node_modules/pkg/README.md", "# pkg\n\nA dependency readme.\n")
+        r = dreamlint.run_scan(self.root, 90, default_ignores=False)
+        self.assertEqual(r["notes_scanned"], 2)
+
+    def test_exclude_glob(self):
+        write(self.root, "a.md", "# A\n\nKeep this note.\n")
+        write(self.root, "archive/old.md", "# Old\n\nArchived note.\n")
+        write(self.root, "archive/deeper/older.md", "# Older\n\nDeeper archived note.\n")
+        for pattern in ("archive/**", "archive/", "archive"):
+            r = dreamlint.run_scan(self.root, 90, exclude=(pattern,))
+            self.assertEqual([n.rel for n in r["_notes"]], ["a.md"], pattern)
+
+    def test_dreamlintignore_file(self):
+        write(self.root, "a.md", "# A\n\nKeep this note.\n")
+        write(self.root, "drafts/x.md", "# X\n\nA draft.\n")
+        write(self.root, ".dreamlintignore", "# drafts are not memory\ndrafts/\n")
+        r = scan(self.root)
+        self.assertEqual([n.rel for n in r["_notes"]], ["a.md"])
+
+
+class TestNearDuplicatePairs(unittest.TestCase):
+    """Issue #5: the indexed search finds exactly what a full scan finds."""
+
+    def test_matches_brute_force(self):
+        import random
+        rng = random.Random(7)
+        words = [f"w{i}" for i in range(60)]
+        sets = []
+        for _ in range(250):
+            if sets and rng.random() < 0.3:
+                base = list(rng.choice(sets))
+                base[rng.randrange(len(base))] = rng.choice(words)
+                sets.append(frozenset(base + rng.sample(words, rng.randint(0, 1))))
+            else:
+                sets.append(frozenset(rng.sample(words, rng.randint(4, 14))))
+        pool = [type("P", (), {"tokens": t})() for t in sets]
+        brute = [(i, j) for i in range(len(sets)) for j in range(i + 1, len(sets))
+                 if len(sets[i] & sets[j]) / len(sets[i] | sets[j]) >= 0.85]
+        self.assertTrue(brute)
+        self.assertEqual(dreamlint.near_duplicate_pairs(pool, 0.85), brute)
+
+
 class TestCli(unittest.TestCase):
     def run_cli(self, *argv, cwd=None):
         return subprocess.run([sys.executable, str(SCRIPT), *argv],
@@ -393,6 +469,15 @@ class TestCli(unittest.TestCase):
             proc = self.run_cli(str(root))
             self.assertIn("SUPERSEDED (1)", proc.stdout)
             self.assertNotIn("SUPERSEDEDS", proc.stdout)
+
+    def test_exclude_flag_on_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "notes"
+            root.mkdir()
+            write(root, "a.md", "# A\n\nThe user prefers tea over coffee in the morning always.\n")
+            write(root, "old/b.md", "# B\n\nThe user prefers tea over coffee in the morning always.\n")
+            self.assertEqual(self.run_cli(str(root)).returncode, 1)
+            self.assertEqual(self.run_cli(str(root), "--exclude", "old/**").returncode, 0)
 
     def test_exit_2_missing_folder(self):
         proc = self.run_cli("/nonexistent/folder/xyz")
