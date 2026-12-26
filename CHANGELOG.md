@@ -22,7 +22,7 @@ alphabetical order. Patch releases keep their city.
 - `--exclude`, `.dreamlintignore` and `--no-default-ignores`;
   `node_modules`, `venv`, `dist`, `build` and dot-folders are skipped by
   default. (#5)
-- `examples/memory` sample folder, CI on Python 3.9 and 3.13, contributing
+- `examples/memory` sample folder, CI on Python 3.10 and 3.13, contributing
   guide and bug-report template. (#4)
 
 ### Changed
